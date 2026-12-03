@@ -2,10 +2,12 @@ name: deploy
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+  workflow_dispatch:
 
 concurrency:
-  group: deploy-${{ github.ref }}
+  group: deploy-main
   cancel-in-progress: true
 
 permissions:
@@ -13,47 +15,70 @@ permissions:
   packages: write
 
 env:
-  IMAGE: ghcr.io/samex-26/pagosya-api
+  REGISTRO: ghcr.io
+  REPO_IMAGEN: pagosya-api
+  PUERTO: 8080
 
 jobs:
-  deploy:
+  desplegar:
+    name: construir, probar y publicar
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
 
-      - name: Calcular tag del commit
-        id: vars
-        run: echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - name: Calcular tag e imagen
+        id: meta
+        run: |
+          tag="$(git rev-parse --short=7 HEAD)"
+          imagen="${REGISTRO}/${GITHUB_REPOSITORY_OWNER,,}/${REPO_IMAGEN}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "imagen=${imagen}" >> "$GITHUB_OUTPUT"
+          echo "Version: ${tag} -> ${imagen}:${tag}"
 
-      - name: Iniciar sesión en GHCR
+      - name: Preparar Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Iniciar sesion en GHCR
         uses: docker/login-action@v3
         with:
-          registry: ghcr.io
+          registry: ${{ env.REGISTRO }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Construir la imagen
-        run: |
-          docker build --build-arg APP_VERSION=${{ steps.vars.outputs.tag }} \
-            -t ${{ env.IMAGE }}:${{ steps.vars.outputs.tag }} app/
+      - name: Construir la imagen sin publicarla
+        uses: docker/build-push-action@v6
+        with:
+          context: app
+          load: true
+          push: false
+          build-args: |
+            APP_VERSION=${{ steps.meta.outputs.tag }}
+          tags: ${{ steps.meta.outputs.imagen }}:${{ steps.meta.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
-      - name: Levantar el contenedor
+      - name: Arrancar el contenedor
         run: |
-          docker run -d --name pagosya-api -p 8080:8000 \
-            ${{ env.IMAGE }}:${{ steps.vars.outputs.tag }}
+          docker run -d --name pagosya-smoke \
+            --publish "${PUERTO}:8000" \
+            "${{ steps.meta.outputs.imagen }}:${{ steps.meta.outputs.tag }}"
 
-      - name: Smoke test
+      - name: Smoke test contra el puerto publicado
         run: |
-          for i in $(seq 1 30); do
-            if curl -fsS localhost:8080/ >/dev/null 2>&1; then
-              echo "OK ${{ steps.vars.outputs.tag }}"
+          esperado="PagosYA api ${{ steps.meta.outputs.tag }}"
+          respuesta=""
+          for intento in $(seq 1 20); do
+            respuesta="$(curl -fsS --max-time 2 "http://localhost:${PUERTO}/" 2>/dev/null || true)"
+            if [ "${respuesta}" = "${esperado}" ]; then
+              echo "Smoke OK: ${respuesta}"
               exit 0
             fi
-            sleep 0.5
+            sleep 1
           done
-          echo "smoke falló con ${{ steps.vars.outputs.tag }}" >&2
-          docker logs pagosya-api
+          echo "Smoke FALLO tras ${intento} intentos. Esperado: '${esperado}'. Recibido: '${respuesta:-<sin respuesta>}'" >&2
+          docker logs pagosya-smoke >&2 || true
           exit 1
 
-      - name: Publicar imagen (solo si el smoke pasó)
-        run: docker push ${{ env.IMAGE }}:${{ steps.vars.outputs.tag }}
+      - name: Publicar la imagen aprobada
+        run: docker push "${{ steps.meta.outputs.imagen }}:${{ steps.meta.outputs.tag }}"
